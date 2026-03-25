@@ -3,10 +3,16 @@ Research AI Agent
 
 A AI-based research assistant that leverages web search, Wikipedia,
 and arXiv to gather and synthesize information on any topic.
+
+It contains the following features:
+✔ HITL approve / edit / reject
+✔ SqliteSaver persistence
+✔ Command(resume=...) graph continuation
 """
 
 import time
 import functools
+import json
 from datetime import datetime
 
 from langchain_core.messages import HumanMessage, AIMessage
@@ -24,7 +30,9 @@ from langchain_community.utilities import (
     ArxivAPIWrapper
 )
 
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
+
 from langchain.agents import create_agent
 from langchain_ollama import ChatOllama
 
@@ -146,8 +154,13 @@ tools = [ddgs_tool, wiki_tool, arxiv_tool, get_current_datetime]
 # ============================================================
 
 SYSTEM_RESEARCH_PROMPT = """
-You are a Research AI Agent specialized in conducting research.
-Use the appropriate tools and provide structured responses.
+You are a professional Research AI Agent.
+
+Guidelines:
+• Use tools when necessary
+• Combine multiple sources
+• Provide structured responses
+• Keep answers concise but informative
 """
 
 
@@ -162,14 +175,14 @@ def create_research_agent():
         temperature=0
     )
 
-    memory = MemorySaver()
+    memory = SqliteSaver.from_conn_string("research_agent.db")
 
     agent = create_agent(
         llm,
         tools,
         system_prompt=SYSTEM_RESEARCH_PROMPT,
         checkpointer=memory,
-        interrupt_before=["tools"],
+        interrupt_before=["tools"]
     )
 
     return agent
@@ -181,84 +194,109 @@ def create_research_agent():
 
 def handle_human_approval(agent, config):
 
-    current_state = agent.get_state(config)
-    last_message = current_state.values["messages"][-1]
+    state = agent.get_state(config)
+    last_message = state.values["messages"][-1]
 
     if not hasattr(last_message, "tool_calls") or not last_message.tool_calls:
-        return True
+        return Command(resume=True)
 
-    print("\n[Human-in-the-Loop] Agent wants to call:")
+    print("\n[Human-in-the-Loop] Agent proposes tool usage:\n")
 
     for tc in last_message.tool_calls:
-        print(f" - {tc['name']} | input: {tc['args']}")
+        print(f"Tool: {tc['name']}")
+        print(f"Arguments: {tc['args']}")
+        print("------")
 
     for tc in last_message.tool_calls:
         if not tool_limiter.check(tc["name"]):
-            return False
+            return Command(resume=False)
 
     while True:
 
-        approval = input("Approve tool calls? (y/n): ").strip().lower()
+        decision = input(
+            "\nApprove tool call?\n"
+            "[y] approve\n"
+            "[e] edit arguments\n"
+            "[n] reject\n> "
+        ).lower()
 
-        if approval in ("y", "yes"):
-            return True
+        if decision == "y":
 
-        elif approval in ("n", "no"):
-            return False
+            return Command(resume=True)
+
+        elif decision == "e":
+
+            for tc in last_message.tool_calls:
+
+                print(f"\nEditing tool: {tc['name']}")
+                print(f"Current args: {tc['args']}")
+
+                new_args = input("Enter new arguments as JSON:\n")
+
+                try:
+                    tc["args"] = json.loads(new_args)
+
+                except:
+                    print("Invalid JSON. Keeping original args.")
+
+            return Command(resume=True)
+
+        elif decision == "n":
+
+            return Command(
+                resume=False,
+                update={
+                    "messages": [
+                        HumanMessage(
+                            content="Tool usage rejected. Provide answer without tools."
+                        )
+                    ]
+                }
+            )
 
         else:
-            print("Please enter y or n.")
+
+            print("Invalid input.")
 
 
 # ============================================================
-# STREAM RESPONSE (FIXED)
+# STREAM RESPONSE
 # ============================================================
 
 def stream_response(agent, query, config):
 
-    input_messages = {"messages": [HumanMessage(content=query)]}
+    tool_limiter.reset()
 
-    for chunk in agent.stream(input_messages, config, stream_mode="values"):
+    input_messages = {
+        "messages": [
+            HumanMessage(content=query)
+        ]
+    }
+
+    for chunk in agent.stream(
+        input_messages,
+        config,
+        stream_mode="values"
+    ):
 
         last_message = chunk["messages"][-1]
 
         if isinstance(last_message, AIMessage):
 
             if last_message.content:
-                print(f"Agent: {last_message.content}")
+                print(f"\nAgent: {last_message.content}")
 
             elif last_message.tool_calls:
-                print("\n[Agent preparing tools...]")
+                print("\n[Agent preparing tool call...]")
 
-    approved = handle_human_approval(agent, config)
+    command = handle_human_approval(agent, config)
 
-    if approved:
+    result = agent.invoke(command, config)
 
-        try:
-            result = agent.invoke({"messages": []}, config)   # FIXED LINE
+    final_message = result["messages"][-1]
 
-            last_message = result["messages"][-1]
-
-            if isinstance(last_message, AIMessage):
-                print(f"Agent: {last_message.content}")
-
-        except Exception as e:
-            print(f"Error resuming agent: {e}")
-
-    else:
-
-        rejection = {
-            "messages": [
-                HumanMessage(content="Tool calls rejected. Answer without tools.")
-            ]
-        }
-
-        result = agent.invoke(rejection, config)
-
-        last_message = result["messages"][-1]
-
-        if isinstance(last_message, AIMessage):
-            print(f"Agent: {last_message.content}")
+    if isinstance(final_message, AIMessage):
+        print(f"\nAgent: {final_message.content}")
 
 
 # ============================================================
@@ -266,6 +304,7 @@ def stream_response(agent, query, config):
 # ============================================================
 
 def banner():
+
     purple = "\033[95m"
     pink = "\033[38;5;213m"
     blue = "\033[94m"
@@ -298,6 +337,7 @@ def banner():
     print(gold + " ✦ Intelligent Research   •   Multi-Source   •   AI Powered ✦\n" + reset)
     print(purple + " Type 'quit', 'exit', or 'q' to stop.\n" + reset)
 
+
 # ============================================================
 # MAIN
 # ============================================================
@@ -308,7 +348,11 @@ def main():
 
     agent = create_research_agent()
 
-    config = {"configurable": {"thread_id": "research-session-1"}}
+    config = {
+        "configurable": {
+            "thread_id": "research-session-1"
+        }
+    }
 
     while True:
 
@@ -316,6 +360,7 @@ def main():
             query = input("You: ").strip()
 
         except (KeyboardInterrupt, EOFError):
+
             print("\nGoodbye!")
             break
 
@@ -323,13 +368,20 @@ def main():
             continue
 
         if query.lower() in ("quit", "exit", "q"):
+
             print("\nGoodBye! Happy Researching!")
             break
 
         try:
-            stream_response(agent, query, config)
+
+            stream_response(
+                agent,
+                query,
+                config
+            )
 
         except Exception as err:
+
             print(f"Error: {err}")
 
 
